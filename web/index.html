@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blindfold · a server that reads digits it cannot see</title>
+<style>
+  :root { color-scheme: dark; --fg: #e9e6df; --dim: #8f8a80; --acc: #f2c14e; --card: #1a1916; --line: #2c2a25; }
+  body { margin: 0; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; background: #11100e; color: var(--fg); }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px; }
+  h1 { font-size: 26px; margin: 0; } h1 span { color: var(--acc); }
+  p.lead { color: var(--dim); margin: 6px 0 28px; max-width: 640px; }
+  .grid { display: grid; grid-template-columns: 300px 1fr 1fr; gap: 20px; align-items: start; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  h2 { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); margin: 0 0 12px; font-weight: 600; }
+  canvas { display: block; border-radius: 10px; }
+  #pad { background: #000; cursor: crosshair; touch-action: none; }
+  button { font: inherit; padding: 9px 16px; border-radius: 9px; border: 1px solid var(--line); background: #24221e; color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--acc); color: #1a1500; border: 0; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  ol { margin: 0; padding-left: 18px; } li { margin: 4px 0; color: var(--dim); } li.done { color: var(--fg); } li b { color: var(--acc); font-weight: 600; }
+  .pred { font-size: 96px; font-weight: 700; line-height: 1; color: var(--acc); }
+  .bars div { display: grid; grid-template-columns: 14px 1fr 44px; gap: 8px; align-items: center; font-size: 13px; margin: 3px 0; }
+  .bars i { display: block; height: 8px; background: var(--acc); border-radius: 4px; }
+  .note { color: var(--dim); font-size: 13px; margin-top: 10px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>blind<span>fold</span></h1>
+  <p class="lead">Draw a digit. Your browser encrypts it with CKKS homomorphic encryption, the server runs a neural network on the <em>ciphertext</em>, and only your browser can decrypt the answer. The secret key never leaves this page.</p>
+  <div class="grid">
+    <div class="card">
+      <h2>1 · your digit</h2>
+      <canvas id="pad" width="280" height="280"></canvas>
+      <div class="row"><button class="primary" id="go" disabled>Encrypt &amp; classify</button><button id="clear">Clear</button></div>
+      <div class="note" id="ready">generating keys…</div>
+    </div>
+    <div class="card">
+      <h2>2 · what the server sees</h2>
+      <canvas id="noise" width="256" height="256"></canvas>
+      <div class="note" id="ctinfo">The first bytes of the ciphertext the server receives, drawn as pixels.</div>
+      <ol id="steps" style="margin-top:12px"></ol>
+    </div>
+    <div class="card">
+      <h2>3 · decrypted in your browser</h2>
+      <div class="pred" id="pred">?</div>
+      <div class="bars" id="bars"></div>
+    </div>
+  </div>
+</main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const pad = $('pad'), g = pad.getContext('2d');
+g.lineWidth = 22; g.lineCap = g.lineJoin = 'round'; g.strokeStyle = '#fff';
+let drawing = false, last = null;
+const pos = (e) => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * 280 / r.width, (e.clientY - r.top) * 280 / r.height]; };
+pad.onpointerdown = (e) => { drawing = true; last = pos(e); pad.setPointerCapture(e.pointerId); };
+pad.onpointermove = (e) => { if (!drawing) return; const p = pos(e); g.beginPath(); g.moveTo(...last); g.lineTo(...p); g.stroke(); last = p; };
+pad.onpointerup = () => (drawing = false);
+$('clear').onclick = () => { g.clearRect(0, 0, 280, 280); $('pred').textContent = '?'; $('bars').innerHTML = ''; };
+
+// MNIST-style preprocessing: crop to the ink, scale into 20x20, centre of mass at the centre of 28x28
+function toMnist() {
+  const src = g.getImageData(0, 0, 280, 280).data;
+  let x0 = 280, y0 = 280, x1 = 0, y1 = 0;
+  for (let y = 0; y < 280; y++) for (let x = 0; x < 280; x++) if (src[(y * 280 + x) * 4] > 20) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  if (x1 < x0) return null;
+  const w = x1 - x0 + 1, h = y1 - y0 + 1, s = 20 / Math.max(w, h);
+  const c = document.createElement('canvas'); c.width = c.height = 28;
+  const cg = c.getContext('2d');
+  cg.imageSmoothingEnabled = true; cg.imageSmoothingQuality = 'high';
+  cg.drawImage(pad, x0, y0, w, h, 0, 0, w * s, h * s);
+  const small = cg.getImageData(0, 0, 28, 28).data;
+  let m = 0, mx = 0, my = 0;
+  for (let y = 0; y < 28; y++) for (let x = 0; x < 28; x++) { const v = small[(y * 28 + x) * 4]; m += v; mx += v * x; my += v * y; }
+  const dx = Math.round(14 - mx / m), dy = Math.round(14 - my / m);
+  const out = new Float32Array(784);
+  for (let y = 0; y < 28; y++) for (let x = 0; x < 28; x++) {
+    const sx = x - dx, sy = y - dy;
+    if (sx >= 0 && sx < 28 && sy >= 0 && sy < 28) out[y * 28 + x] = small[(sy * 28 + sx) * 4] / 255;
+  }
+  return out;
+}
+
+const { instance } = await WebAssembly.instantiateStreaming(fetch('/blindfold.wasm'), {});
+const ex = instance.exports;
+const mem = () => new Uint8Array(ex.memory.buffer);
+const put = (bytes) => { const p = ex.bf_inbox(bytes.length); mem().set(bytes, p); };
+const kb = (n) => n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : (n / 1e3).toFixed(0) + ' KB';
+const steps = [];
+const step = (html) => { steps.push(html); $('steps').innerHTML = steps.map((s) => `<li class="done">${s}</li>`).join(''); };
+
+let t = performance.now();
+put(crypto.getRandomValues(new Uint8Array(32)));
+const ekLen = ex.bf_keygen();
+const keyMs = performance.now() - t;
+const ek = mem().slice(ex.bf_eval_keys(), ex.bf_eval_keys() + ekLen);
+t = performance.now();
+const session = await fetch('/api/keys', { method: 'POST', body: ek }).then((r) => r.text());
+$('ready').textContent = `keys ready: generated in ${keyMs.toFixed(0)} ms, ${kb(ekLen)} of evaluation keys uploaded (they let the server compute, not decrypt)`;
+$('go').disabled = false;
+
+$('go').onclick = async () => {
+  const px = toMnist();
+  if (!px) return;
+  steps.length = 0;
+  $('go').disabled = true;
+  let t0 = performance.now();
+  put(new Uint8Array(px.buffer));
+  const n = ex.bf_encrypt();
+  const ct = mem().slice(ex.bf_out(), ex.bf_out() + n);
+  step(`encrypted in your browser: <b>${(performance.now() - t0).toFixed(0)} ms</b>, ${kb(n)}`);
+  drawNoise(ct);
+  t0 = performance.now();
+  const res = await fetch(`/api/infer/${session}`, { method: 'POST', body: ct });
+  const out = new Uint8Array(await res.arrayBuffer());
+  step(`server ran the network on the ciphertext: <b>${res.headers.get('X-Server-Ms')} ms</b> (round trip ${(performance.now() - t0).toFixed(0)} ms), ${kb(out.length)} back`);
+  t0 = performance.now();
+  put(out);
+  const logits = new Float64Array(ex.memory.buffer, ex.bf_decrypt(), 10).slice();
+  step(`decrypted here: <b>${(performance.now() - t0).toFixed(0)} ms</b>`);
+  const mx = Math.max(...logits), e = logits.map((l) => Math.exp(l - mx)), z = e.reduce((a, b) => a + b);
+  const best = logits.indexOf(mx);
+  $('pred').textContent = best;
+  $('bars').innerHTML = [...e].map((v, i) => `<div><span>${i}</span><i style="width:${(100 * v / z).toFixed(1)}%"></i><span>${(100 * v / z).toFixed(1)}%</span></div>`).join('');
+  $('go').disabled = false;
+};
+
+function drawNoise(ct) {
+  const c = $('noise').getContext('2d'), img = c.createImageData(256, 256);
+  for (let i = 0; i < 256 * 256; i++) { const v = ct[16 + i] ?? 0; img.data.set([v, v, v, 255], i * 4); }
+  c.putImageData(img, 0, 0);
+  $('ctinfo').textContent = `${kb(ct.length)} of ciphertext, the first 64 KB drawn as pixels. This is all the server ever receives.`;
+}
+</script>
+</body>
+</html>
